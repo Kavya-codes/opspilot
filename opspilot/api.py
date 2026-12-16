@@ -11,13 +11,16 @@ from . import db
 from .agent import Agent
 from .cache import RateLimiter
 from .providers import build_router
+from .store import make_checkpointer
 from .tools import ToolError
 
 app = FastAPI(title="OpsPilot")
-conn = db.connect(os.getenv("DB_PATH", "opspilot.db")); db.seed(conn)
-agent = Agent(conn, date.fromisoformat(os.getenv("DEMO_TODAY", "2026-12-12")), router=build_router())
+DATABASE_URL = os.getenv("DATABASE_URL")
+conn = db.connect(DATABASE_URL or os.getenv("DB_PATH", "opspilot.db")); db.seed(conn)
+agent = Agent(conn, date.fromisoformat(os.getenv("DEMO_TODAY", "2026-12-12")), router=build_router(),
+              checkpointer=make_checkpointer(DATABASE_URL), mcp=os.getenv("MCP_URL") or True)
 limiter = RateLimiter(max_calls=20, window=60)
-lock = threading.Lock()                       # sqlite demo only; Postgres removes this
+lock = threading.Lock()                       # one shared DB connection; a connection pool would remove this
 ADMIN_KEY = os.environ["ADMIN_API_KEY"]
 
 def _admin(key):
@@ -50,8 +53,7 @@ def chat(body: Chat, request: Request, x_customer_id: str = Header(...)):
 @app.get("/threads/{thread_id}")
 def thread(thread_id: str, x_customer_id: str = Header(...)):
     with lock:
-        row = conn.execute("SELECT state FROM threads WHERE thread_id=?", (thread_id,)).fetchone()
-    st = json.loads(row["state"]) if row else None
+        st = agent.get_thread(thread_id)
     if not st or st["customer_id"] != x_customer_id:
         raise HTTPException(404, "not found")
     return {"status": st["status"], "reply": st["reply"]}

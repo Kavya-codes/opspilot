@@ -43,6 +43,14 @@ pip install -r requirements.txt
 ADMIN_API_KEY=change-me uvicorn opspilot.api:app --reload
 ```
 
+## Run with Docker (API + MCP server + Postgres)
+```
+cp .env.example .env && docker compose up --build   # API on :8000
+```
+The agent is a LangGraph graph with a Postgres checkpointer: a refund waiting for approval survives an API restart
+(`tests/test_postgres.py`). Tool calls go through an MCP client; the suite runs both directly and with `OPSPILOT_MCP=1`.
+Not yet verified: the Docker images themselves (CI builds the API image), Redis, Langfuse, pgvector, live Gemini/Groq.
+
 ## Web UI
 ```
 cd web && npm install && npm run dev      # API must be running on :8000; open :3000

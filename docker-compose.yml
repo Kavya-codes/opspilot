@@ -1,16 +1,25 @@
 services:
+  db:
+    image: postgres:16
+    environment: { POSTGRES_USER: opspilot, POSTGRES_PASSWORD: opspilot, POSTGRES_DB: opspilot }
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U opspilot"], interval: 3s, retries: 20 }
+  mcp:
+    build: .
+    command: ["python", "-m", "opspilot.mcp_server"]
+    environment:
+      MCP_TRANSPORT: http
+      PORT: "8001"
+      DATABASE_URL: postgresql://opspilot:opspilot@db:5432/opspilot
+    depends_on: { db: { condition: service_healthy } }
   api:
     build: .
     ports: ["8000:8000"]
     environment:
       ADMIN_API_KEY: ${ADMIN_API_KEY:?set ADMIN_API_KEY in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
-    volumes: ["opspilot-data:/data"]
-  mcp:
-    build: .
-    command: ["python", "-m", "opspilot.mcp_server"]
-    environment: { DB_PATH: /data/opspilot.db }
-    volumes: ["opspilot-data:/data"]
-    profiles: ["mcp"]
+      DATABASE_URL: postgresql://opspilot:opspilot@db:5432/opspilot
+      MCP_URL: http://mcp:8001/mcp
+    depends_on: [mcp]
 volumes:
-  opspilot-data:
+  pgdata:

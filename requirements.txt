@@ -2,6 +2,9 @@
 fastapi
 uvicorn
 fastmcp
+langgraph
+langgraph-checkpoint-postgres
+psycopg[binary]
 google-genai
 groq
 pytest

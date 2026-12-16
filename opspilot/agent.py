@@ -1,11 +1,18 @@
-"""OpsPilot agent: an explicit graph  guard -> classify -> policy -> tools -> risk -> respond,
-with a durable human-in-the-loop pause between `risk` and `resume`.
-Nodes are plain functions so they port 1:1 to LangGraph nodes (+ interrupt/Command + Postgres checkpointer)."""
-import json, re, uuid
+"""OpsPilot agent as a LangGraph graph: guard -> classify -> policy -> tools -> risk -> approval -> wait -> resume -> respond.
+`wait` uses interrupt(): state is checkpointed (Postgres in production) and the graph resumes after an admin decision.
+Tools run through an MCP client when `mcp` is set."""
+import asyncio, copy, re, uuid
+from typing import TypedDict
+from fastmcp import Client
+from fastmcp.exceptions import ToolError as McpToolError
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from datetime import date
 from .cache import TTLCache, normalize
 from .config import AUTO_REFUND_LIMIT
 from .guardrails import detect_injection
+from .mcp_server import build_server
 from .llm import LLMRouter, grounded
 from .policy import POLICY_DOCS
 from .retrieval import PolicyRetriever
@@ -33,69 +40,102 @@ TEMPLATES = {
 }
 PHRASED_BY_LLM = {"refunded", "pending_approval", "denied", "rejected", "order_status"}
 
+class State(TypedDict, total=False):
+    thread_id: str; customer_id: str; message: str; intent: str | None; order_id: str | None
+    order: dict | None; eligibility: dict | None; policy_hits: list; approval_id: int | None
+    outcome: str | None; facts: dict; reply: str | None; status: str; events: list
+
+NODES = ["guard", "classify", "policy", "tools", "risk", "approval", "wait", "resume", "respond"]
+MCP_TOOLS = {"get_order_status", "check_refund_eligibility", "issue_refund", "create_support_ticket"}
+
 class Agent:
-    def __init__(self, conn, today: date, router: LLMRouter | None = None, cache: TTLCache | None = None):
+    """mcp: None = call ToolBox directly; True = in-process MCP server; "http://..." = remote MCP server."""
+    def __init__(self, conn, today: date, router: LLMRouter | None = None, cache: TTLCache | None = None,
+                 checkpointer=None, mcp=None):
         self.conn, self.today = conn, today
         self.tools = ToolBox(conn, today)
         self.retriever = PolicyRetriever(POLICY_DOCS)
         self.router = router or LLMRouter([])
         self.cache = cache or TTLCache()
+        self.mcp = build_server(self.tools) if mcp is True else (mcp or None)
+        g = StateGraph(State)
+        for n in NODES:
+            g.add_node(n, self._wrap(n))
+        g.add_edge(START, "guard")
+        self.graph = g.compile(checkpointer=checkpointer or InMemorySaver())
+
+    def _wrap(self, name):
+        fn = getattr(self, "n_" + name)
+        def node(state):
+            s = copy.deepcopy(state)
+            s["events"] = []                       # each node reports only its own events
+            nxt = fn(s)
+            return Command(update=s, goto=END if nxt == "END" else nxt)
+        return node
 
     # ---------- public API ----------
     def stream(self, customer_id: str, message: str, thread_id: str | None = None):
-        state = {"thread_id": thread_id or uuid.uuid4().hex, "customer_id": customer_id, "message": message,
-                 "intent": None, "order_id": None, "order": None, "eligibility": None, "policy_hits": [],
-                 "approval_id": None, "outcome": None, "facts": {}, "reply": None, "status": "running", "events": []}
-        yield from self._run(state, "guard")
+        tid = thread_id or uuid.uuid4().hex
+        init = {"thread_id": tid, "customer_id": customer_id, "message": message, "intent": None, "order_id": None,
+                "order": None, "eligibility": None, "policy_hits": [], "approval_id": None, "outcome": None,
+                "facts": {}, "reply": None, "status": "running", "events": []}
+        yield from self._drive(init, tid)
+
+    def _drive(self, inp, tid):
+        cfg = {"configurable": {"thread_id": tid}}
+        for upd in self.graph.stream(inp, cfg, stream_mode="updates"):
+            for node, delta in upd.items():
+                if node == "__interrupt__" or not delta:
+                    continue
+                for ev in delta.get("events", []):
+                    yield ev, self.graph.get_state(cfg).values
+
+    def _finish(self, gen, tid):
+        events = [ev for ev, _ in gen]
+        state = dict(self.graph.get_state({"configurable": {"thread_id": tid}}).values)
+        state["events"] = events
+        return state
 
     def handle(self, customer_id, message, thread_id=None):
-        state = None
-        for _ev, state in self.stream(customer_id, message, thread_id):
-            pass
-        return state
+        tid = thread_id or uuid.uuid4().hex
+        return self._finish(self.stream(customer_id, message, tid), tid)
+
+    def get_thread(self, thread_id: str):
+        return self.graph.get_state({"configurable": {"thread_id": thread_id}}).values or None
 
     def resume(self, thread_id: str):
-        """Continue a paused thread after an admin decision. Reads the decision from the DB, never from the caller."""
-        row = self.conn.execute("SELECT state FROM threads WHERE thread_id=?", (thread_id,)).fetchone()
-        if not row:
+        """Continue a paused thread after an admin decision. The decision is read from the DB, never from the caller."""
+        st = self.get_thread(thread_id)
+        if not st:
             raise ToolError("unknown_thread")
-        state = json.loads(row["state"])
-        if state["status"] != "awaiting_approval":
+        if st["status"] != "awaiting_approval":
             raise ToolError("thread_not_waiting")
-        state["status"] = "running"
-        state["events"] = []
-        state["_resume"] = True
-        yield from self._run(state, "resume")
+        yield from self._drive(Command(resume=True), thread_id)
 
     def thread_for_approval(self, approval_id: int):
-        for r in self.conn.execute("SELECT thread_id, state FROM threads"):
-            st = json.loads(r["state"])
-            if st.get("approval_id") == approval_id and st["status"] == "awaiting_approval":
-                return r["thread_id"]
-        return None
+        row = self.conn.execute("SELECT thread_id FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        return row["thread_id"] if row else None
 
     def resume_state(self, thread_id):
-        state = None
-        for _ev, state in self.resume(thread_id):
-            pass
-        return state
-
-    # ---------- runner ----------
-    def _run(self, state, node):
-        while node != "END":
-            before = len(state["events"])
-            node = getattr(self, "n_" + node)(state)
-            self.conn.execute("INSERT OR REPLACE INTO threads VALUES (?,?)", (state["thread_id"], json.dumps(state)))
-            self.conn.commit()
-            for ev in state["events"][before:]:
-                yield ev, state
+        return self._finish(self.resume(thread_id), thread_id)
 
     def _ev(self, state, step, **detail):
         state["events"].append({"step": step, **detail})
 
     def _tool(self, state, name, **kwargs):
         self._ev(state, "tool", name=name, args={k: v for k, v in kwargs.items() if k != "customer_id"})
+        if self.mcp is not None and name in MCP_TOOLS:
+            return self._mcp_call(name, customer_id=state["customer_id"], **kwargs)
         return getattr(self.tools, name)(customer_id=state["customer_id"], **kwargs)
+
+    def _mcp_call(self, name, **args):
+        async def go():
+            async with Client(self.mcp) as c:
+                return (await c.call_tool(name, args)).data
+        try:
+            return asyncio.run(go())
+        except McpToolError as e:
+            raise ToolError(re.sub(r"^Error calling tool '[^']*': ", "", str(e)))
 
     # ---------- nodes ----------
     def n_guard(self, s):
@@ -169,23 +209,34 @@ class Agent:
             except ToolError as e:            # e.g. a concurrent request already refunded it
                 s["outcome"], s["facts"]["reason"] = "denied", str(e)
             return "respond"
+        return "approval"
+
+    def n_approval(self, s):
+        e, oid = s["eligibility"], s["order_id"]
         why = e["reason"] if e["decision"] == "needs_review" else f"amount above {inr(AUTO_REFUND_LIMIT)} auto-approval limit"
         try:
             a = self._tool(s, "request_approval", order_id=oid, reason=why)
         except ToolError:
             s["outcome"] = "under_review"
             return "respond"
+        self.conn.execute("UPDATE approvals SET thread_id=? WHERE id=?", (s["thread_id"], a["approval_id"]))
+        self.conn.commit()
         s["approval_id"], s["outcome"], s["status"] = a["approval_id"], "pending_approval", "awaiting_approval"
         self._ev(s, "paused", approval_id=a["approval_id"], reason=why)
-        s["reply"] = self._render(s)      # tell the customer now; resume() produces the final message
-        return "END"                      # <- durable pause: state is saved by the runner
+        s["reply"] = self._render(s)      # the customer is told now; the final message comes after the decision
+        return "wait"
+
+    def n_wait(self, s):
+        interrupt({"approval_id": s["approval_id"]})      # durable pause: state is checkpointed, graph stops here
+        s["status"] = "running"
+        return "resume"
 
     def n_resume(self, s):
         a = self.conn.execute("SELECT * FROM approvals WHERE id=?", (s["approval_id"],)).fetchone()
         self._ev(s, "resumed", decision=a["status"])
         if a["status"] == "pending":
             s["status"], s["outcome"] = "awaiting_approval", "pending_approval"
-            return "END"
+            return "wait"
         if a["status"] == "approved":
             try:
                 self._tool(s, "issue_refund", order_id=s["order_id"], approval_id=s["approval_id"])
