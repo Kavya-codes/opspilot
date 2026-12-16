@@ -9,3 +9,8 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install fastapi httpx
       - run: python -m unittest discover -s tests -t . -v
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t opspilot-api .

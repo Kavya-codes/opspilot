@@ -3,6 +3,7 @@
 Demo auth: X-Customer-Id header. Replace with real auth (JWT/session) before anything real."""
 import json, os, secrets, threading
 from datetime import date
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -25,6 +26,13 @@ def _admin(key):
 
 class Chat(BaseModel):
     message: str
+
+app.add_middleware(CORSMiddleware, allow_origins=[o for o in os.getenv("CORS_ORIGINS", "").split(",") if o],
+                   allow_methods=["*"], allow_headers=["*"])
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 @app.post("/chat")
 def chat(body: Chat, request: Request, x_customer_id: str = Header(...)):

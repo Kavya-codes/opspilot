@@ -1,0 +1,16 @@
+services:
+  api:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?set ADMIN_API_KEY in .env}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+    volumes: ["opspilot-data:/data"]
+  mcp:
+    build: .
+    command: ["python", "-m", "opspilot.mcp_server"]
+    environment: { DB_PATH: /data/opspilot.db }
+    volumes: ["opspilot-data:/data"]
+    profiles: ["mcp"]
+volumes:
+  opspilot-data:
