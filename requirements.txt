@@ -5,6 +5,8 @@ fastmcp
 langgraph
 langgraph-checkpoint-postgres
 psycopg[binary]
+redis
+langfuse
 google-genai
 groq
 pytest

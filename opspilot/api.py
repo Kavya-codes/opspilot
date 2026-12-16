@@ -9,7 +9,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from . import db
 from .agent import Agent
-from .cache import RateLimiter
+from .cache import make_cache_and_limiter
+from .tracing import record_event, trace
 from .providers import build_router
 from .store import make_checkpointer
 from .tools import ToolError
@@ -17,9 +18,9 @@ from .tools import ToolError
 app = FastAPI(title="OpsPilot")
 DATABASE_URL = os.getenv("DATABASE_URL")
 conn = db.connect(DATABASE_URL or os.getenv("DB_PATH", "opspilot.db")); db.seed(conn)
-agent = Agent(conn, date.fromisoformat(os.getenv("DEMO_TODAY", "2026-12-12")), router=build_router(),
+cache, limiter = make_cache_and_limiter(os.getenv("REDIS_URL"), max_calls=20, window=60)
+agent = Agent(conn, date.fromisoformat(os.getenv("DEMO_TODAY", "2026-12-12")), router=build_router(), cache=cache,
               checkpointer=make_checkpointer(DATABASE_URL), mcp=os.getenv("MCP_URL") or True)
-limiter = RateLimiter(max_calls=20, window=60)
 lock = threading.Lock()                       # one shared DB connection; a connection pool would remove this
 ADMIN_KEY = os.environ["ADMIN_API_KEY"]
 
@@ -35,18 +36,26 @@ app.add_middleware(CORSMiddleware, allow_origins=[o for o in os.getenv("CORS_ORI
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    ping = getattr(getattr(cache, "r", None), "ping", None)
+    try:
+        redis_ok = bool(ping()) if ping else None
+    except Exception:
+        redis_ok = False
+    return {"status": "ok", "db": "postgres" if DATABASE_URL else "sqlite", "cache": type(cache).__name__,
+            "redis_ok": redis_ok, "tracing": bool(os.getenv("LANGFUSE_PUBLIC_KEY")), "mcp": os.getenv("MCP_URL") or "in-process"}
 
 @app.post("/chat")
 def chat(body: Chat, request: Request, x_customer_id: str = Header(...)):
     if not limiter.allow(request.client.host):
         raise HTTPException(429, "rate limited")
     def gen():
-        with lock:
+        with lock, trace("chat", input=body.message[:1000], metadata={"customer_id": x_customer_id}) as span:
             last = None
             for ev, st in agent.stream(x_customer_id, body.message[:1000]):
                 last = st
+                record_event(span, ev)
                 yield f"data: {json.dumps(ev)}\n\n"
+            span.update(output=last["reply"], metadata={"status": last["status"], "thread_id": last["thread_id"]})
             yield f"data: {json.dumps({'step': 'final', 'reply': last['reply'], 'status': last['status'], 'thread_id': last['thread_id']})}\n\n"
     return StreamingResponse(gen(), media_type="text/event-stream")
 

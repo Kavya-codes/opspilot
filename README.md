@@ -49,7 +49,8 @@ cp .env.example .env && docker compose up --build   # API on :8000
 ```
 The agent is a LangGraph graph with a Postgres checkpointer: a refund waiting for approval survives an API restart
 (`tests/test_postgres.py`). Tool calls go through an MCP client; the suite runs both directly and with `OPSPILOT_MCP=1`.
-Not yet verified: the Docker images themselves (CI builds the API image), Redis, Langfuse, pgvector, live Gemini/Groq.
+Redis (cache + rate limit, fail-open) and Langfuse (optional, `LANGFUSE_*` env vars) are unit-tested with fakes only.
+Not yet verified: the Docker images, a live Redis, a live Langfuse project, pgvector, live Gemini/Groq.
 
 ## Web UI
 ```

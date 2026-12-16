@@ -10,7 +10,7 @@ except ImportError:
 @unittest.skipUnless(app, "fastapi/httpx not installed")
 class ApiTest(unittest.TestCase):
     def test_health(self):
-        self.assertEqual(TestClient(app).get("/health").json(), {"status": "ok"})
+        self.assertEqual(TestClient(app).get("/health").json()["status"], "ok")
 
     def test_pause_approve_resume(self):
         c, me, admin = TestClient(app), {"X-Customer-Id": "C1"}, {"X-Admin-Key": os.environ["ADMIN_API_KEY"]}
