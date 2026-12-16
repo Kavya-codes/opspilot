@@ -1,0 +1,8 @@
+# core (tests + CLI demo) needs nothing beyond the standard library
+fastapi
+uvicorn
+fastmcp
+google-genai
+groq
+pytest
+# phase 2: langgraph, langgraph-checkpoint-postgres, psycopg[binary], redis, langfuse

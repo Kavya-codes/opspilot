@@ -1,0 +1,70 @@
+"""Run:
+   ADMIN_API_KEY=change-me uvicorn opspilot.api:app --reload
+Demo auth: X-Customer-Id header. Replace with real auth (JWT/session) before anything real."""
+import json, os, secrets, threading
+from datetime import date
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from . import db
+from .agent import Agent
+from .cache import RateLimiter
+from .providers import build_router
+from .tools import ToolError
+
+app = FastAPI(title="OpsPilot")
+conn = db.connect(os.getenv("DB_PATH", "opspilot.db")); db.seed(conn)
+agent = Agent(conn, date.fromisoformat(os.getenv("DEMO_TODAY", "2026-12-12")), router=build_router())
+limiter = RateLimiter(max_calls=20, window=60)
+lock = threading.Lock()                       # sqlite demo only; Postgres removes this
+ADMIN_KEY = os.environ["ADMIN_API_KEY"]
+
+def _admin(key):
+    if not key or not secrets.compare_digest(key, ADMIN_KEY):
+        raise HTTPException(401, "admin key required")
+
+class Chat(BaseModel):
+    message: str
+
+@app.post("/chat")
+def chat(body: Chat, request: Request, x_customer_id: str = Header(...)):
+    if not limiter.allow(request.client.host):
+        raise HTTPException(429, "rate limited")
+    def gen():
+        with lock:
+            last = None
+            for ev, st in agent.stream(x_customer_id, body.message[:1000]):
+                last = st
+                yield f"data: {json.dumps(ev)}\n\n"
+            yield f"data: {json.dumps({'step': 'final', 'reply': last['reply'], 'status': last['status'], 'thread_id': last['thread_id']})}\n\n"
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+@app.get("/threads/{thread_id}")
+def thread(thread_id: str, x_customer_id: str = Header(...)):
+    with lock:
+        row = conn.execute("SELECT state FROM threads WHERE thread_id=?", (thread_id,)).fetchone()
+    st = json.loads(row["state"]) if row else None
+    if not st or st["customer_id"] != x_customer_id:
+        raise HTTPException(404, "not found")
+    return {"status": st["status"], "reply": st["reply"]}
+
+@app.get("/admin/approvals")
+def pending(x_admin_key: str = Header(None)):
+    _admin(x_admin_key)
+    with lock:
+        return [dict(r) for r in conn.execute("SELECT * FROM approvals WHERE status='pending'")]
+
+class Decision(BaseModel):
+    approved: bool
+
+@app.post("/admin/approvals/{approval_id}/decision")
+def decide(approval_id: int, body: Decision, x_admin_key: str = Header(None)):
+    _admin(x_admin_key)
+    with lock:
+        try:
+            agent.tools.decide_approval(approval_id, "admin", body.approved)
+        except ToolError as e:
+            raise HTTPException(409, str(e))
+        tid = agent.thread_for_approval(approval_id)
+        state = agent.resume_state(tid) if tid else None
+        return {"thread_id": tid, "outcome": state and state["outcome"], "reply": state and state["reply"]}

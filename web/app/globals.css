@@ -1,0 +1,8 @@
+:root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+body { margin: 0; }
+main { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 24px; padding: 24px; }
+section { display: flex; flex-direction: column; gap: 10px; }
+input, select, button { font: inherit; padding: 8px 10px; }
+.card { border: 1px solid #8885; border-radius: 8px; padding: 10px 12px; }
+.steps { font: 12px/1.6 ui-monospace, monospace; opacity: .7; }
+.row { display: flex; gap: 8px; } .row input { flex: 1; min-width: 0; }
