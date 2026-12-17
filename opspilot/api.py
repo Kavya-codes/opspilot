@@ -21,6 +21,10 @@ conn = db.connect(DATABASE_URL or os.getenv("DB_PATH", "opspilot.db")); db.seed(
 cache, limiter = make_cache_and_limiter(os.getenv("REDIS_URL"), max_calls=20, window=60)
 agent = Agent(conn, date.fromisoformat(os.getenv("DEMO_TODAY", "2026-12-12")), router=build_router(), cache=cache,
               checkpointer=make_checkpointer(DATABASE_URL), mcp=os.getenv("MCP_URL") or True)
+if os.getenv("GEMINI_API_KEY"):          # hybrid (BM25 + embeddings) policy search when a key is available
+    from .policy import POLICY_DOCS
+    from .retrieval import GeminiEmbedder, HybridRetriever
+    agent.retriever = HybridRetriever(POLICY_DOCS, GeminiEmbedder(os.environ["GEMINI_API_KEY"]))
 lock = threading.Lock()                       # one shared DB connection; a connection pool would remove this
 ADMIN_KEY = os.environ["ADMIN_API_KEY"]
 
