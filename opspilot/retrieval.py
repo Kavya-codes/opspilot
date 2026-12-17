@@ -35,7 +35,7 @@ def _cosine(a, b):
 
 class GeminiEmbedder:
     """Dense embeddings via the Gemini API. Needs GEMINI_API_KEY; not exercised in CI. Check the model name is still served."""
-    def __init__(self, api_key, model="gemini-embedding-001"):
+    def __init__(self, api_key, model="gemini-embedding-2"):
         from google import genai
         self.client, self.model = genai.Client(api_key=api_key), model
     def embed(self, texts):

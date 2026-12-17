@@ -7,7 +7,7 @@ def _gemini():
     from google import genai
     from google.genai import errors
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
     def call(prompt):
         try:
             return client.models.generate_content(model=model, contents=prompt).text
