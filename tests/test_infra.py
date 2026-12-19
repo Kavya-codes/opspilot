@@ -53,3 +53,13 @@ class TracingTest(unittest.TestCase):
             with tracing.trace("chat", input="hi") as span:
                 tracing.record_event(span, {"step": "tool", "name": "get_order_status"})
         self.assertEqual(seen, [("root", "chat"), ("child", "get_order_status")])
+
+
+class LlmFailureTest(unittest.TestCase):
+    def test_any_provider_error_falls_back_to_template(self):
+        from opspilot.llm import LLMRouter
+        def boom(prompt): raise ValueError("404 model not found")
+        agent, _ = make_agent(router=LLMRouter([("gemini", boom), ("groq", boom)]))
+        st = agent.handle("C1", "refund ORD-1002")
+        self.assertEqual(st["outcome"], "pending_approval")
+        self.assertIn("llm_unavailable", [e["step"] for e in st["events"]])

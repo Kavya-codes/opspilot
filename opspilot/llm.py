@@ -12,7 +12,7 @@ class LLMRouter:
         for name, fn in self.providers:
             try:
                 return fn(prompt), name
-            except RateLimited as e:
+            except Exception as e:           # 429, timeout, bad model name, outage: try the next provider
                 last = e
                 continue
         raise RuntimeError("all providers unavailable") from last
