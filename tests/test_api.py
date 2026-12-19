@@ -23,3 +23,11 @@ class ApiTest(unittest.TestCase):
         r = c.post(f"/admin/approvals/{pending[0]['id']}/decision", json={"approved": True}, headers=admin)
         self.assertEqual(r.json()["outcome"], "refunded")
         self.assertEqual(c.get(f"/threads/{tid}", headers=me).json()["status"], "done")
+
+    def test_decision_on_orphaned_approval_does_not_500(self):
+        from opspilot.api import agent
+        c, admin = TestClient(app), {"X-Admin-Key": os.environ["ADMIN_API_KEY"]}
+        a = agent.tools.request_approval("C4", "ORD-1009", "test")["approval_id"]     # no thread ever paused for it
+        r = c.post(f"/admin/approvals/{a}/decision", json={"approved": False}, headers=admin)
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(r.json()["outcome"])

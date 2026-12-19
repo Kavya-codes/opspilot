@@ -89,5 +89,10 @@ def decide(approval_id: int, body: Decision, x_admin_key: str = Header(None)):
         except ToolError as e:
             raise HTTPException(409, str(e))
         tid = agent.thread_for_approval(approval_id)
-        state = agent.resume_state(tid) if tid else None
+        state = None
+        if tid:
+            try:
+                state = agent.resume_state(tid)
+            except ToolError:      # the run never reached its pause (e.g. it crashed): the decision is still recorded
+                pass
         return {"thread_id": tid, "outcome": state and state["outcome"], "reply": state and state["reply"]}
